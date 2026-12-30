@@ -123,6 +123,9 @@ pub(super) struct Running {
     frame: Option<Frame>,
     status: &'static str,
     pressed: BTreeSet<u32>,
+    /// Tracks whether `modifiers.alt` has been observed while `ALT_L` is held, so a fresh
+    /// `AltLeft` press reporting `alt = false` is not immediately released before flags catch up.
+    alt_left_saw_mod: bool,
     pointer: (u16, u16, u8),
     captured: bool,
     /// What the application preferences say about this console. The desktop sets it before each draw.
@@ -517,6 +520,7 @@ impl Running {
             frame: None,
             status: if visible { "Starting" } else { "External console" },
             pressed: BTreeSet::new(),
+            alt_left_saw_mod: false,
             pointer: (0, 0, 0),
             captured: false,
             rules: Rules::default(),
@@ -707,6 +711,7 @@ impl Running {
         self.captured = false;
         self.moved_from = None;
         self.wait_for_ctrl_release = false;
+        self.alt_left_saw_mod = false;
         for key in self.pressed.clone() {
             self.key(key, false);
         }
@@ -2378,14 +2383,14 @@ impl Running {
         }
     }
     fn key_event(&mut self, event: &Input, alt_released: &mut bool) -> bool {
-        let Self { pressed, rules, session, info, .. } = self;
-        apply_key_event(pressed, rules.release_shortcut, event, alt_released, |sym, down| {
+        let Self { pressed, alt_left_saw_mod, rules, session, info, .. } = self;
+        apply_key_event(pressed, alt_left_saw_mod, rules.release_shortcut, event, alt_released, |sym, down| {
             dispatch_console(session, info, Control::Key(sym, down))
         })
     }
     fn modifiers(&mut self, mods: egui::Modifiers, alt_released: bool) -> bool {
-        let Self { pressed, rules, session, info, .. } = self;
-        if !sync_modifiers(pressed, rules.release_shortcut, mods, alt_released, |sym, down| {
+        let Self { pressed, alt_left_saw_mod, rules, session, info, .. } = self;
+        if !sync_modifiers(pressed, alt_left_saw_mod, rules.release_shortcut, mods, alt_released, |sym, down| {
             dispatch_console(session, info, Control::Key(sym, down))
         }) {
             self.release();
@@ -3450,6 +3455,7 @@ fn press_key(pressed: &mut BTreeSet<u32>, sym: u32, down: bool, mut send: impl F
 
 fn sync_modifiers(
     pressed: &mut BTreeSet<u32>,
+    alt_left_saw_mod: &mut bool,
     release_shortcut: ConsoleReleaseShortcut,
     mods: egui::Modifiers,
     alt_released_in_pass: bool,
@@ -3458,20 +3464,30 @@ fn sync_modifiers(
     if release_held(release_shortcut, mods) {
         return false;
     }
-    // Keep Left Alt from being synthesized when Right Alt (or an Alt release in the same pass)
-    // already accounts for `mods.alt`, while preserving Left Alt if it is genuinely held or if
-    // a platform sends only modifier flags without key events.
-    let alt_left = mods.alt && (pressed.contains(&ALT_L) || (!pressed.contains(&ALT_R) && !alt_released_in_pass));
+    if pressed.contains(&ALT_L) && mods.alt {
+        *alt_left_saw_mod = true;
+    }
+    // Keep a physically held Left Alt down until `mods.alt` catches up, keep Left Alt from being
+    // synthesized when Right Alt (or an Alt release in the same pass) accounts for `mods.alt`, and
+    // still release Left Alt on `mods.alt = false` once the flag has been observed (or synthesized).
+    let alt_left = (pressed.contains(&ALT_L) && (mods.alt || !*alt_left_saw_mod))
+        || (mods.alt && !pressed.contains(&ALT_R) && !alt_released_in_pass);
     for (sym, on) in [(SHIFT, mods.shift), (CTRL_L, mods.ctrl), (ALT_L, alt_left), (SUPER_L, mods.mac_cmd)] {
         if !press_key(pressed, sym, on, &mut send) {
             return false;
         }
+    }
+    if alt_left && mods.alt {
+        *alt_left_saw_mod = true;
+    } else if !alt_left {
+        *alt_left_saw_mod = false;
     }
     true
 }
 
 fn apply_key_event(
     pressed_keys: &mut BTreeSet<u32>,
+    alt_left_saw_mod: &mut bool,
     release_shortcut: ConsoleReleaseShortcut,
     event: &Input,
     alt_released_in_pass: &mut bool,
@@ -3486,14 +3502,24 @@ fn apply_key_event(
         if release_held(release_shortcut, *modifiers) {
             return false;
         }
-        if let Some(sym) = keysym(physical)
-            && !press_key(pressed_keys, sym, true, &mut send)
-        {
-            return false;
+        if let Some(sym) = keysym(physical) {
+            if !press_key(pressed_keys, sym, true, &mut send) {
+                return false;
+            }
+            if sym == ALT_L {
+                *alt_left_saw_mod |= modifiers.alt;
+            }
         }
-        return sync_modifiers(pressed_keys, release_shortcut, *modifiers, *alt_released_in_pass, send);
+        return sync_modifiers(
+            pressed_keys,
+            alt_left_saw_mod,
+            release_shortcut,
+            *modifiers,
+            *alt_released_in_pass,
+            send,
+        );
     }
-    if !sync_modifiers(pressed_keys, release_shortcut, *modifiers, *alt_released_in_pass, &mut send) {
+    if !sync_modifiers(pressed_keys, alt_left_saw_mod, release_shortcut, *modifiers, *alt_released_in_pass, &mut send) {
         return false;
     }
     if !*repeat && let Some(sym) = keysym(physical) {
@@ -3501,6 +3527,9 @@ fn apply_key_event(
             return false;
         }
         if is_alt_key && !*pressed {
+            if sym == ALT_L {
+                *alt_left_saw_mod = false;
+            }
             *alt_released_in_pass = true;
         }
     }
@@ -4331,6 +4360,7 @@ fn altgr_and_alt_keys_forward_right_alt_without_spurious_left_alt() {
 
     // Case A: Linux AltGr+Q on latam/de/fr/es layouts (AltRight sets neither ctrl nor alt).
     let mut pressed = BTreeSet::new();
+    let mut alt_left_saw_mod = false;
     let mut sent = Vec::new();
     let mut alt_released = false;
     for ev in [
@@ -4339,12 +4369,12 @@ fn altgr_and_alt_keys_forward_right_alt_without_spurious_left_alt() {
         key_ev(Key::Q, Key::Q, false, none),
         key_ev(Key::AltRight, Key::AltRight, false, none),
     ] {
-        assert!(apply_key_event(&mut pressed, shortcut, &ev, &mut alt_released, |sym, down| {
+        assert!(apply_key_event(&mut pressed, &mut alt_left_saw_mod, shortcut, &ev, &mut alt_released, |sym, down| {
             sent.push((sym, down));
             true
         }));
     }
-    assert!(sync_modifiers(&mut pressed, shortcut, none, alt_released, |sym, down| {
+    assert!(sync_modifiers(&mut pressed, &mut alt_left_saw_mod, shortcut, none, alt_released, |sym, down| {
         sent.push((sym, down));
         true
     }));
@@ -4360,7 +4390,7 @@ fn altgr_and_alt_keys_forward_right_alt_without_spurious_left_alt() {
         key_ev(Key::Q, Key::Q, false, shift),
         key_ev(Key::AltRight, Key::AltRight, false, none),
     ] {
-        assert!(apply_key_event(&mut pressed, shortcut, &ev, &mut alt_released, |sym, down| {
+        assert!(apply_key_event(&mut pressed, &mut alt_left_saw_mod, shortcut, &ev, &mut alt_released, |sym, down| {
             sent.push((sym, down));
             true
         }));
@@ -4378,12 +4408,12 @@ fn altgr_and_alt_keys_forward_right_alt_without_spurious_left_alt() {
         key_ev(Key::Q, Key::Q, false, alt),
         key_ev(Key::AltRight, Key::AltRight, false, alt),
     ] {
-        assert!(apply_key_event(&mut pressed, shortcut, &ev, &mut alt_released, |sym, down| {
+        assert!(apply_key_event(&mut pressed, &mut alt_left_saw_mod, shortcut, &ev, &mut alt_released, |sym, down| {
             sent.push((sym, down));
             true
         }));
     }
-    assert!(sync_modifiers(&mut pressed, shortcut, alt, alt_released, |sym, down| {
+    assert!(sync_modifiers(&mut pressed, &mut alt_left_saw_mod, shortcut, alt, alt_released, |sym, down| {
         sent.push((sym, down));
         true
     }));
@@ -4394,12 +4424,12 @@ fn altgr_and_alt_keys_forward_right_alt_without_spurious_left_alt() {
     sent.clear();
     alt_released = false;
     for ev in [key_ev(Key::AltLeft, Key::AltLeft, true, alt), key_ev(Key::AltLeft, Key::AltLeft, false, alt)] {
-        assert!(apply_key_event(&mut pressed, shortcut, &ev, &mut alt_released, |sym, down| {
+        assert!(apply_key_event(&mut pressed, &mut alt_left_saw_mod, shortcut, &ev, &mut alt_released, |sym, down| {
             sent.push((sym, down));
             true
         }));
     }
-    assert!(sync_modifiers(&mut pressed, shortcut, alt, alt_released, |sym, down| {
+    assert!(sync_modifiers(&mut pressed, &mut alt_left_saw_mod, shortcut, alt, alt_released, |sym, down| {
         sent.push((sym, down));
         true
     }));
@@ -4407,11 +4437,74 @@ fn altgr_and_alt_keys_forward_right_alt_without_spurious_left_alt() {
     assert!(pressed.is_empty());
 
     sent.clear();
-    assert!(sync_modifiers(&mut pressed, shortcut, alt, false, |sym, down| {
+    assert!(sync_modifiers(&mut pressed, &mut alt_left_saw_mod, shortcut, alt, false, |sym, down| {
         sent.push((sym, down));
         true
     }));
-    assert!(sync_modifiers(&mut pressed, shortcut, none, false, |sym, down| {
+    assert!(sync_modifiers(&mut pressed, &mut alt_left_saw_mod, shortcut, none, false, |sym, down| {
+        sent.push((sym, down));
+        true
+    }));
+    assert_eq!(sent, vec![(ALT_L, true), (ALT_L, false)]);
+    assert!(pressed.is_empty());
+
+    // Case D2: Left Alt pressed with `alt = false` (before `ModifiersChanged` updates `mods.alt`)
+    // must not emit a spurious up/down tap on same-pass syncs or when `alt = true` catches up.
+    sent.clear();
+    alt_released = false;
+    assert!(apply_key_event(
+        &mut pressed,
+        &mut alt_left_saw_mod,
+        shortcut,
+        &key_ev(Key::AltLeft, Key::AltLeft, true, none),
+        &mut alt_released,
+        |sym, down| {
+            sent.push((sym, down));
+            true
+        }
+    ));
+    // Simulate a pointer-event sync in the same pass still reporting `alt = false`.
+    assert!(sync_modifiers(&mut pressed, &mut alt_left_saw_mod, shortcut, none, alt_released, |sym, down| {
+        sent.push((sym, down));
+        true
+    }));
+    // End-of-pass sync sees `alt = true`, then a chord and release with pre-release `alt = true`.
+    assert!(sync_modifiers(&mut pressed, &mut alt_left_saw_mod, shortcut, alt, alt_released, |sym, down| {
+        sent.push((sym, down));
+        true
+    }));
+    for ev in [
+        key_ev(Key::F, Key::F, true, alt),
+        key_ev(Key::F, Key::F, false, alt),
+        key_ev(Key::AltLeft, Key::AltLeft, false, alt),
+    ] {
+        assert!(apply_key_event(&mut pressed, &mut alt_left_saw_mod, shortcut, &ev, &mut alt_released, |sym, down| {
+            sent.push((sym, down));
+            true
+        }));
+    }
+    assert_eq!(sent, vec![(ALT_L, true), (0x66, true), (0x66, false), (ALT_L, false)]);
+    assert!(pressed.is_empty());
+
+    // A missed AltLeft release after `mods.alt` has been observed still releases on `alt = false`.
+    sent.clear();
+    alt_released = false;
+    assert!(apply_key_event(
+        &mut pressed,
+        &mut alt_left_saw_mod,
+        shortcut,
+        &key_ev(Key::AltLeft, Key::AltLeft, true, none),
+        &mut alt_released,
+        |sym, down| {
+            sent.push((sym, down));
+            true
+        }
+    ));
+    assert!(sync_modifiers(&mut pressed, &mut alt_left_saw_mod, shortcut, alt, alt_released, |sym, down| {
+        sent.push((sym, down));
+        true
+    }));
+    assert!(sync_modifiers(&mut pressed, &mut alt_left_saw_mod, shortcut, none, false, |sym, down| {
         sent.push((sym, down));
         true
     }));
@@ -4427,7 +4520,7 @@ fn altgr_and_alt_keys_forward_right_alt_without_spurious_left_alt() {
         key_ev(Key::AltRight, Key::AltRight, false, alt),
         key_ev(Key::AltLeft, Key::AltLeft, false, none),
     ] {
-        assert!(apply_key_event(&mut pressed, shortcut, &ev, &mut alt_released, |sym, down| {
+        assert!(apply_key_event(&mut pressed, &mut alt_left_saw_mod, shortcut, &ev, &mut alt_released, |sym, down| {
             sent.push((sym, down));
             true
         }));
@@ -4443,7 +4536,7 @@ fn altgr_and_alt_keys_forward_right_alt_without_spurious_left_alt() {
         key_ev(Key::AltLeft, Key::AltLeft, false, alt),
         key_ev(Key::AltRight, Key::AltRight, false, none),
     ] {
-        assert!(apply_key_event(&mut pressed, shortcut, &ev, &mut alt_released, |sym, down| {
+        assert!(apply_key_event(&mut pressed, &mut alt_left_saw_mod, shortcut, &ev, &mut alt_released, |sym, down| {
             sent.push((sym, down));
             true
         }));
@@ -4458,6 +4551,7 @@ fn altgr_and_alt_keys_forward_right_alt_without_spurious_left_alt() {
     let ctrl_alt = egui::Modifiers { ctrl: true, alt: true, ..none };
     assert!(apply_key_event(
         &mut pressed,
+        &mut alt_left_saw_mod,
         shortcut,
         &key_ev(Key::AltRight, Key::AltRight, true, none),
         &mut alt_released,
@@ -4468,6 +4562,7 @@ fn altgr_and_alt_keys_forward_right_alt_without_spurious_left_alt() {
     ));
     assert!(!apply_key_event(
         &mut pressed,
+        &mut alt_left_saw_mod,
         shortcut,
         &key_ev(Key::A, Key::A, true, ctrl_alt),
         &mut alt_released,
@@ -4493,18 +4588,22 @@ fn altgr_survives_craft_ui_pass_events() {
     use std::{cell::RefCell, rc::Rc};
 
     let pressed = Rc::new(RefCell::new(BTreeSet::new()));
+    let alt_left_saw_mod = Rc::new(RefCell::new(false));
     let syms: Rc<RefCell<Vec<(u32, bool)>>> = Rc::new(RefCell::new(Vec::new()));
     let pressed_cb = Rc::clone(&pressed);
+    let saw_mod_cb = Rc::clone(&alt_left_saw_mod);
     let syms_cb = Rc::clone(&syms);
 
     let mut fixture = Fixture::new(move |ui| {
         let mods = ui.input(|i| i.modifiers);
         let mut alt_released = false;
         let mut state = pressed_cb.borrow_mut();
+        let mut saw_mod = saw_mod_cb.borrow_mut();
         for (_, event) in craft_ui::runtime::keys::pass_events(ui.ctx()) {
             if matches!(event, Input::Key { .. }) {
                 assert!(apply_key_event(
                     &mut state,
+                    &mut saw_mod,
                     ConsoleReleaseShortcut::CtrlAlt,
                     &event,
                     &mut alt_released,
@@ -4515,10 +4614,17 @@ fn altgr_survives_craft_ui_pass_events() {
                 ));
             }
         }
-        assert!(sync_modifiers(&mut state, ConsoleReleaseShortcut::CtrlAlt, mods, alt_released, |sym, down| {
-            syms_cb.borrow_mut().push((sym, down));
-            true
-        }));
+        assert!(sync_modifiers(
+            &mut state,
+            &mut saw_mod,
+            ConsoleReleaseShortcut::CtrlAlt,
+            mods,
+            alt_released,
+            |sym, down| {
+                syms_cb.borrow_mut().push((sym, down));
+                true
+            }
+        ));
     });
     fixture.room(egui::vec2(320., 200.)).settle();
 
