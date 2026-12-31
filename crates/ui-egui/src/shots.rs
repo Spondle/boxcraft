@@ -899,23 +899,38 @@ fn editor_scroll_reaches_the_footer_divider() {
         "editor scroll clip bottom ({}) stops above footer divider ({divider_y})",
         scroll_clip.max.y
     );
-    // Scrolling down keeps the bottom caption fully above the footer divider on Linux x86-64.
+    // Scrolling down moves the bottom caption from below the footer divider to fully above it on Linux x86-64.
     if crate::PERSISTENT_HOST {
+        let caption_rect = |fixture: &craft_ui::testing::Fixture| {
+            let tree = fixture.tree();
+            let note = tree
+                .keys()
+                .into_iter()
+                .find(|key| tree.name_of(*key).is_some_and(|name| name.starts_with("Intel e1000 by default.")))
+                .expect("Network card caption");
+            fixture.target(note).expect("Network card caption rect").rect
+        };
+        let before = caption_rect(&fixture);
+        assert!(
+            before.bottom() > divider_y,
+            "Network card caption bottom ({}) should start below footer divider ({divider_y})",
+            before.bottom()
+        );
         let pane = egui::pos2(heading_rect.center().x, (heading_rect.bottom() + divider_y) * 0.5);
         fixture.frame(vec![egui::Event::PointerMoved(pane)]);
         fixture.frame(vec![craft_ui::testing::pointer::wheel(-2000.)]);
         fixture.idle(30).settle();
-        let tree = fixture.tree();
-        let note = tree
-            .keys()
-            .into_iter()
-            .find(|key| tree.name_of(*key).is_some_and(|name| name.starts_with("Intel e1000 by default.")))
-            .expect("Network card caption");
-        let rect = fixture.target(note).expect("Network card caption rect").rect;
+        let after = caption_rect(&fixture);
         assert!(
-            rect.bottom() <= divider_y,
+            after.top() < before.top(),
+            "Network card caption did not move up on scroll (before top {}, after top {})",
+            before.top(),
+            after.top()
+        );
+        assert!(
+            after.bottom() <= divider_y,
             "Network card caption bottom ({}) extends past footer divider ({divider_y})",
-            rect.bottom()
+            after.bottom()
         );
     }
 }
